@@ -1,0 +1,79 @@
+name: capstan
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    restart: unless-stopped
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    volumes:
+      # Runs as uid 10001. A named volume just works; for a bind mount,
+      # `chown -R 10001:10001` the host directory first.
+      - rustfs-data:/data
+    ports:
+      # Clients download results straight from here via presigned URLs, so it
+      # must be reachable at S3_PUBLIC_ENDPOINT (put TLS in front in production).
+      - "9000:9000"
+      - "127.0.0.1:9001:9001" # web console, local only
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  capstan:
+    build:
+      context: .
+      dockerfile: Containerfile
+    restart: unless-stopped
+    # tini as PID 1: forwards SIGTERM and reaps orphaned grandchildren of jobs.
+    init: true
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      API_KEYS: ${API_KEYS:?set API_KEYS in .env}
+      # Prefixes job ids and object keys; unique per instance sharing a bucket.
+      INSTANCE_ID: ${INSTANCE_ID:-default}
+      S3_ENDPOINT: http://rustfs:9000
+      # Host+port the *client* uses to reach rustfs. It is baked into (and signed
+      # in) every presigned URL, so it can't be rewritten by a proxy afterwards.
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_BUCKET: capstan
+      S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+      RESULT_TTL_SECS: ${RESULT_TTL_SECS:-259200} # 3 days
+      PRESIGN_TTL_SECS: ${PRESIGN_TTL_SECS:-3600}
+      JOB_TIMEOUT_SECS: ${JOB_TIMEOUT_SECS:-32400} # 9 hours
+      # Allow input URLs on private networks (e.g. the rustfs service above).
+      INPUT_ALLOW_PRIVATE: ${INPUT_ALLOW_PRIVATE:-false}
+    volumes:
+      - scratch:/scratch
+    ports:
+      - "8080:8080"
+    # Running jobs get SIGTERM, then are re-queued on the next start.
+    stop_grace_period: 30s
+    healthcheck:
+      # Distroless image: no curl, so the binary checks itself.
+      test: ["CMD", "/usr/local/bin/capstan", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  rustfs-data:
+  # Job scratch space. This is the volume that needs to live on real block
+  # storage sized for your largest concurrent jobs. To pin it to a disk:
+  #   scratch:
+  #     driver: local
+  #     driver_opts: { type: none, o: bind, device: /mnt/fast-disk/capstan-scratch }
+  # (and `chown 65532:65532` that directory: the image runs as distroless "nonroot").
+  scratch:

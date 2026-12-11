@@ -1,0 +1,25 @@
+[package]
+name = "capstan"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# SHA-256 and HMAC (SigV4 signing, key hashing), and rustls' crypto provider.
+aws-lc-rs = "1"
+futures-util = "0.3.34"
+hex = "0.4.3"
+libc = "0.2.191"
+ntex = { version = "4", default-features = false, features = ["tokio"] }
+# S3 requests and input fetching. rustls on aws-lc-rs.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1.29.3", features = ["v7"] }
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
