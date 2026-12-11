@@ -189,3 +189,12 @@ Clients route: keep the list of instance URLs, ask each `GET /status` for free c
 - `GET /jobs` and the janitor `GET` every manifest. That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
 - No end-to-end checksum is stored with results. If you need one, have the job write a `SHA256SUMS` file (the example job logs checksums).
 - In production, give capstan a RustFS IAM user limited to its bucket instead of the root credentials, and put TLS in front of both ports.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.
