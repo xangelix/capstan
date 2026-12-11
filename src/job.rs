@@ -26,6 +26,16 @@ pub struct Input {
     pub url: String,
 }
 
+/// A result the caller wants somewhere else: when the job succeeds, the
+/// file `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to `url`
+/// (typically presigned into the caller's own bucket) instead of being kept
+/// in the server's bucket. Like input URLs, it is never returned by the API.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Output {
+    pub name: String,
+    pub url: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
@@ -42,6 +52,11 @@ pub struct Manifest {
     pub params: serde_json::Value,
     #[serde(default)]
     pub inputs: Vec<Input>,
+    #[serde(default)]
+    pub outputs: Vec<Output>,
+    /// Outputs uploaded to their URLs (filled in on success).
+    #[serde(default)]
+    pub delivered: Vec<FileEntry>,
     /// SHA-256 (hex) of the `Idempotency-Key` it was submitted with, so
     /// deleting the job can drop the key's mapping too.
     #[serde(default)]
@@ -87,6 +102,9 @@ pub struct JobView {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileView>,
+    /// Declared outputs uploaded to the caller's URLs (no download URL here).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<FileEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_url: Option<String>,
     /// When the presigned URLs above stop working. Poll again for fresh ones.

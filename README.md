@@ -34,7 +34,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}]}`, both optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). |
+| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). |
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
@@ -47,9 +47,11 @@ Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Severa
 
 **Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so capstan never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store.
 
+**Outputs.** By default every file the job writes is kept in the server's bucket and served through presigned `files[].url`. A declared output is delivered instead: when the job succeeds, `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to its URL (typically presigned into the caller's bucket, at most 5 GiB) and listed under `delivered` (name and size) rather than `files`. A declared output the job didn't write fails the job. Output URLs follow the same rules as input URLs: same name charset, never returned by the API, non-public addresses refused unless `INPUT_ALLOW_PRIVATE=true`. So a job can read from and write to the caller's storage while the server never holds the caller's credentials.
+
 ### Idempotency
 
-Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params` or input *names* is a `409` (input URLs may differ, since presigned links change on every request). Keys are per tenant and per instance.
+Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params` or input or output *names* is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance.
 
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
@@ -158,7 +160,7 @@ capstan bucket
 | `JANITOR_INTERVAL_SECS` | `900` | |
 | `MAX_WAIT_SECS` | `60` | Long-poll cap. |
 | `MAX_PARAMS_BYTES` | `65536` | |
-| `MAX_INPUTS` | `16` | Inputs per job. |
+| `MAX_INPUTS` | `16` | Inputs per job (and, separately, outputs). |
 | `MAX_INPUT_BYTES` | `68719476736` (64 GiB) | Total input bytes per job; `0` = no limit. Inputs live on the scratch volume while the job runs. |
 | `INPUT_ALLOW_PRIVATE` | `false` | Allow input URLs on loopback/private/link-local addresses. |
 | `HTTP_WORKERS` | `2` | ntex worker threads. Request handling is light; all I/O runs on a separate runtime. |

@@ -17,7 +17,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::config::{Config, JobMode, SECRET_ENV};
 use crate::fetch;
-use crate::job::{FileEntry, FileView, Input, JobState, JobView, Manifest, StatusView, now};
+use crate::job::{FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now};
 use crate::store::{KeyRecord, S3Error, Store};
 use crate::worker::{self, Worker};
 
@@ -219,6 +219,7 @@ impl Engine {
         tenant: &str,
         params: serde_json::Value,
         inputs: Vec<Input>,
+        outputs: Vec<Output>,
         idempotency_key: Option<String>,
     ) -> Result<Submitted, EngineError> {
         let size = serde_json::to_vec(&params).map(|v| v.len()).unwrap_or(usize::MAX);
@@ -235,27 +236,45 @@ impl Engine {
                 self.cfg.max_inputs
             )));
         }
+        if outputs.len() > self.cfg.max_inputs {
+            return Err(EngineError::BadRequest(format!(
+                "too many outputs ({} > {})",
+                outputs.len(),
+                self.cfg.max_inputs
+            )));
+        }
         let mut names = std::collections::HashSet::new();
         for input in &inputs {
-            fetch::validate(input, self.cfg.input_allow_private).map_err(EngineError::BadRequest)?;
+            fetch::validate(&input.name, &input.url, self.cfg.input_allow_private)
+                .map_err(|e| EngineError::BadRequest(format!("input {e}")))?;
             if !names.insert(input.name.as_str()) {
                 return Err(EngineError::BadRequest(format!("duplicate input name {:?}", input.name)));
             }
         }
+        let mut names = std::collections::HashSet::new();
+        for output in &outputs {
+            fetch::validate(&output.name, &output.url, self.cfg.input_allow_private)
+                .map_err(|e| EngineError::BadRequest(format!("output {e}")))?;
+            if !names.insert(output.name.as_str()) {
+                return Err(EngineError::BadRequest(format!("duplicate output name {:?}", output.name)));
+            }
+        }
 
         let Some(key) = idempotency_key else {
-            let view = self.create(tenant, params, inputs, None).await?;
+            let view = self.create(tenant, params, inputs, outputs, None).await?;
             return Ok(Submitted { view, replayed: false });
         };
         if key.is_empty() || key.len() > 255 || key.chars().any(char::is_control) {
             return Err(EngineError::BadRequest("Idempotency-Key must be 1-255 printable characters".into()));
         }
         let key_hash = sha256_hex(key.as_bytes());
-        // Presigned input URLs change on every resubmit, so only their names count.
+        // Presigned URLs change on every resubmit, so only the names count.
         let fingerprint = {
-            let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
-            let canonical = serde_json::to_vec(&serde_json::json!({ "params": params, "inputs": names }))
-                .expect("json serializes");
+            let ins: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
+            let outs: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+            let canonical =
+                serde_json::to_vec(&serde_json::json!({ "params": params, "inputs": ins, "outputs": outs }))
+                    .expect("json serializes");
             sha256_hex(&canonical)
         };
 
@@ -274,7 +293,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
-        let view = self.create(tenant, params, inputs, Some(key_hash.clone())).await?;
+        let view = self.create(tenant, params, inputs, outputs, Some(key_hash.clone())).await?;
         let record = KeyRecord { job_id: view.id.clone(), fingerprint };
         self.store.put_key_record(tenant, &key_hash, &record).await?;
         Ok(Submitted { view, replayed: false })
@@ -285,6 +304,7 @@ impl Engine {
         tenant: &str,
         params: serde_json::Value,
         inputs: Vec<Input>,
+        outputs: Vec<Output>,
         idempotency_key: Option<String>,
     ) -> Result<JobView, EngineError> {
         let limit = self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs;
@@ -298,6 +318,8 @@ impl Engine {
             state: JobState::Queued,
             params,
             inputs,
+            outputs,
+            delivered: vec![],
             idempotency_key,
             attempts: 0,
             created_at: now(),
@@ -456,6 +478,7 @@ impl Engine {
             progress: None,
             error: m.error.clone(),
             files: vec![],
+            delivered: if m.state == JobState::Succeeded { m.delivered.clone() } else { vec![] },
             log_url: None,
             urls_expire_at: None,
         };
@@ -597,19 +620,32 @@ impl Engine {
             tracing::warn!("persisting uploading state failed: {e}");
         }
         let upload = async {
-            let mut files = Vec::new();
-            for (path, name) in walk_files(&out_dir).await? {
-                let key = self.store.file_key(&m.tenant, &m.id, &name);
-                let size = self.store.upload_file(&path, &key).await?;
-                tracing::info!("uploaded {name} ({size} bytes)");
-                files.push(FileEntry { name, size });
+            let (mut files, mut delivered) = (Vec::new(), Vec::new());
+            for (path, name) in walk_files(&out_dir).await.map_err(|e| format!("listing results: {e}"))? {
+                if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
+                    let size = fetch::deliver(&self.http, &path, output).await?;
+                    tracing::info!("delivered {name} ({size} bytes) to {}", fetch::redact(&output.url));
+                    delivered.push(FileEntry { name, size });
+                } else {
+                    let key = self.store.file_key(&m.tenant, &m.id, &name);
+                    let size = self.store.upload_file(&path, &key).await.map_err(|e| format!("uploading {name}: {e}"))?;
+                    tracing::info!("uploaded {name} ({size} bytes)");
+                    files.push(FileEntry { name, size });
+                }
             }
-            Ok::<_, S3Error>(files)
+            if let Some(missing) = m.outputs.iter().find(|o| !delivered.iter().any(|d| d.name == o.name)) {
+                return Err(format!("the job did not produce its declared output {:?}", missing.name));
+            }
+            Ok::<_, String>((files, delivered))
         };
         let outcome = tokio::select! {
             r = upload => match r {
-                Ok(files) => Outcome::Succeeded(files),
-                Err(e) => Outcome::Failed(format!("uploading results: {e}")),
+                Ok((files, delivered)) => {
+                    let set = move |m: &mut Manifest| m.delivered = delivered;
+                    self.active.lock().unwrap()[id].manifest.send_modify(set);
+                    Outcome::Succeeded(files)
+                }
+                Err(e) => Outcome::Failed(e),
             },
             _ = cancelled(cancel) => return Outcome::Cancelled,
         };

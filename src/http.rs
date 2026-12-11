@@ -4,7 +4,7 @@
 //! ```text
 //! GET    /healthz                     no auth
 //! GET    /status                       -> capacity (slots, running, queued)
-//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}]}
+//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}], "outputs": [{"name", "url"}]}
 //!                [Idempotency-Key: <key>]  -> 202 job (200 if the key replayed a job)
 //! GET    /jobs                         -> [job]   (no download URLs)
 //! GET    /jobs/{id}?wait=<secs>        -> job     (long-poll; presigned URLs when done)
@@ -117,6 +117,9 @@ struct SubmitBody {
     /// Files to fetch into `$JOB_INPUT_DIR` before the job runs.
     #[serde(default)]
     inputs: Vec<crate::job::Input>,
+    /// Results to upload to these URLs instead of the server's bucket.
+    #[serde(default)]
+    outputs: Vec<crate::job::Output>,
 }
 
 macro_rules! tri {
@@ -145,7 +148,7 @@ async fn submit(req: HttpRequest, body: Bytes) -> HttpResponse {
     };
     let eng = engine().clone();
     let submitted =
-        tri!(on_engine(async move { eng.submit(&tenant, parsed.params, parsed.inputs, key).await }).await);
+        tri!(on_engine(async move { eng.submit(&tenant, parsed.params, parsed.inputs, parsed.outputs, key).await }).await);
     if submitted.replayed {
         let mut r = HttpResponse::Ok().json(&submitted.view);
         r.headers_mut().insert(
@@ -194,7 +197,7 @@ pub async fn serve(listen: &str) -> std::io::Result<()> {
     // Params plus headroom for the envelope and the input URLs (presigned
     // URLs run to a couple of KB).
     let cfg = &engine().cfg;
-    let body_limit = cfg.max_params_bytes + 4096 + cfg.max_inputs * 8192;
+    let body_limit = cfg.max_params_bytes + 4096 + cfg.max_inputs * 2 * 8192;
     web::HttpServer::new(async move |_| {
         web::App::new()
             .with_config(web::WebAppConfig::default().set_value(web::types::PayloadConfig::new(body_limit)))
